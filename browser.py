@@ -1,11 +1,13 @@
-"""HTML Copy Browser 4.0 — native desktop application.
+"""HTML Copy Browser 8.0 — native desktop application.
 Install: python -m pip install PySide6
-Run:     python html_browser_dark.py
-Test:    python html_browser_dark.py --self-test (no Qt required)
+Run:     python html_browser_ultra.py
+Test:    python html_browser_ultra.py --self-test (no Qt required)
 """
 from __future__ import annotations
 
 import codecs
+from bisect import bisect_left, bisect_right
+from email.utils import parsedate_to_datetime
 import csv
 import json
 import zipfile
@@ -22,8 +24,9 @@ import threading
 import time
 import unittest
 import zlib
-from collections import OrderedDict
-from dataclasses import dataclass, replace
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from dataclasses import dataclass, replace, asdict
 from html import escape, unescape
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,12 +34,22 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit, urlunsplit, urldefrag
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.robotparser import RobotFileParser
 
 MAX_BYTES = 12 * 1024 * 1024
 MAX_ARCHIVE_META = 64 * 1024
 MAX_TEXT_CHARS = 2_000_000
 TIMEOUT = 15
 MAX_LINKS = 10000
+MAX_TREE_PAGES = 100_000
+MAX_TREE_DEPTH = 200
+MAX_TREE_WORKERS = 64
+MAX_TREE_LINKS = 50_000
+MAX_GRAPH_EDGES = 2_000_000
+DEFAULT_GRAPH_EDGES = 200_000
+MAX_TREE_FILE = 512 * 1024 * 1024
+TREE_EVENT_BUFFER = 4096
+CONNECTION_PAGE_SIZE = 1000
 
 
 def normalize_url(value):
@@ -84,8 +97,16 @@ class SafeRedirect(HTTPRedirectHandler):
     max_redirections = 8
     max_repeats = 3
 
+    def __init__(self, redirect_ok=None):
+        super().__init__()
+        self.redirect_ok = redirect_ok
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return super().redirect_request(req, fp, code, msg, headers, normalize_url(newurl))
+        target = normalize_url(newurl)
+        if self.redirect_ok is not None and not self.redirect_ok(target):
+            fp.close()
+            raise ValueError('Redirect blocked by crawl scope or robots.txt: ' + target)
+        return super().redirect_request(req, fp, code, msg, headers, target)
 
 
 def decode_html(data, charset=None):
@@ -159,18 +180,18 @@ def check_cancel(event):
         raise Cancelled("Request cancelled.")
 
 
-def fetch_page(url, cancel=None, progress=None):
+def fetch_page(url, cancel=None, progress=None, redirect_ok=None):
     check_cancel(cancel)
     url = normalize_url(url)
     requested, fragment = urldefrag(url)
     start = time.monotonic()
     request = Request(requested, headers={
-        'User-Agent': 'HTMLCopyBrowser/4.0 (read-only HTML viewer)',
+        'User-Agent': 'HTMLCopyBrowser/8.0 (read-only HTML viewer)',
         'Accept': 'text/html,application/xhtml+xml,text/plain;q=0.8',
         'Accept-Encoding': 'gzip, deflate',
     })
     try:
-        response = build_opener(SafeRedirect()).open(request, timeout=TIMEOUT)
+        response = build_opener(SafeRedirect(redirect_ok)).open(request, timeout=TIMEOUT)
     except HTTPError as exc:
         if 300 <= exc.code < 400:
             exc.close()
@@ -207,7 +228,7 @@ def fetch_page(url, cancel=None, progress=None):
             final += '#' + fragment
         charset = response.headers.get_content_charset()
         # Avoid retaining cookies or authentication-related headers in snapshots.
-        allowed_headers = {'content-type', 'content-length', 'content-encoding', 'last-modified', 'etag', 'cache-control', 'date', 'server'}
+        allowed_headers = {'content-type', 'content-length', 'content-encoding', 'last-modified', 'etag', 'cache-control', 'date', 'server', 'retry-after'}
         headers = tuple((k, v) for k, v in response.headers.items() if k.lower() in allowed_headers)
         return Page(final, response.getcode(), raw, decode_html(raw, charset),
                     mime, time.monotonic() - start, charset, headers)
@@ -408,10 +429,12 @@ def make_preview(page, origin, assets):
         assets = False
     if page.mime == 'text/plain':
         return Preview(start + '<pre style="white-space:pre-wrap">' + escape(page.source) + '</pre>', (), '', page.source[:MAX_TEXT_CHARS])
-    finder = BaseFinder()
-    finder.feed(page.source)
-    finder.close()
-    base = resolve(page.url, finder.href) or page.url
+    base = page.url
+    if re.search(r'<base\b', page.source, re.I):
+        finder = BaseFinder()
+        finder.feed(page.source)
+        finder.close()
+        base = resolve(page.url, finder.href) or page.url
     parser = PreviewParser(base, origin, assets)
     parser.feed(page.source)
     parser.close()
@@ -538,6 +561,10 @@ class HistoryEntry:
         return (self.url, self.snapshot)
 
 
+def page_memory(page):
+    return sys.getsizeof(page.raw) + sys.getsizeof(page.source)
+
+
 class History:
     def __init__(self):
         self.entries = []
@@ -571,12 +598,12 @@ class History:
             self.index = len(self.entries) - 1
         previous = self.cache.pop(entry.key, None)
         if previous is not None:
-            self.cache_bytes -= len(previous.raw)
+            self.cache_bytes -= page_memory(previous)
         self.cache[entry.key] = page
-        self.cache_bytes += len(page.raw)
+        self.cache_bytes += page_memory(page)
         while len(self.cache) > 12 or self.cache_bytes > 36 * 1024 * 1024:
             _, evicted = self.cache.popitem(last=False)
-            self.cache_bytes -= len(evicted.raw)
+            self.cache_bytes -= page_memory(evicted)
 
     def get(self, url):
         return self._get((url, None))
@@ -692,6 +719,629 @@ def write_bookmarks(path, bookmarks):
         tmp.unlink(missing_ok=True)
 
 
+# ---------------- Recursive site tree (independent of Qt) ----------------
+
+
+def tree_url(url):
+    """Identity for a page: discard fragments, normalize default HTTP ports.
+
+    Keep paths, trailing slashes and query strings: they may represent different pages.
+    """
+    return canonical_tree_url(normalize_url(url))
+
+
+def canonical_tree_url(url):
+    """Fast identity conversion for an already validated, normalized URL."""
+    p = urlsplit(url)
+    host = p.hostname.lower()
+    if ':' in host:
+        host = '[' + host + ']'
+    port = p.port
+    default = 443 if p.scheme == 'https' else 80
+    if port is not None and port != default:
+        host += ':' + str(port)
+    return urlunsplit((p.scheme, host, p.path, p.query, ''))
+
+
+class TreeLinkParser(HTMLParser):
+    """Extract navigation links without building a second rendered HTML document."""
+    def __init__(self, base, collect_links=True, link_limit=MAX_TREE_LINKS):
+        super().__init__(convert_charrefs=True)
+        self.base = base
+        self.collect_links = collect_links
+        self.link_limit = link_limit
+        self.truncated = False
+        self.links = {}
+        self.href_cache = {}
+        self.anchor = None
+        self.label = ''
+        self.in_title = False
+        self.title = ''
+        self.skip = []
+
+    def finish_anchor(self):
+        if self.anchor is not None:
+            text = ' '.join(self.label.split())
+            if text and not self.links[self.anchor]:
+                self.links[self.anchor] = text
+        self.anchor = None
+        self.label = ''
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {'script', 'style', 'template', 'iframe', 'object', 'textarea'}:
+            self.skip.append(tag)
+            return
+        if self.skip:
+            return
+        if tag == 'title':
+            self.in_title = True
+        if not self.collect_links or tag not in ('a', 'area', 'img'):
+            return
+        a = first_attrs(attrs)
+        if tag in ('a', 'area'):
+            self.finish_anchor()
+            href = a.get('href')
+            if href in self.href_cache:
+                target = self.href_cache[href]
+            else:
+                target = resolve(self.base, href)
+                if target:
+                    target = canonical_tree_url(target)
+                if len(self.href_cache) < self.link_limit:
+                    self.href_cache[href] = target
+            if target:
+                if target not in self.links and len(self.links) >= self.link_limit:
+                    self.truncated = True
+                    return
+                self.links.setdefault(target, '')
+                self.anchor = target
+                self.label = (a.get('aria-label') or a.get('title') or a.get('alt') or '')[:250]
+                if tag == 'area':
+                    self.finish_anchor()
+        elif tag == 'img' and self.anchor and a.get('alt'):
+            self.label += (' ' + a['alt'])[:max(0, 250 - len(self.label))]
+
+    def handle_endtag(self, tag):
+        if self.skip:
+            if tag in self.skip:
+                while self.skip.pop() != tag:
+                    pass
+            return
+        if tag == 'a':
+            self.finish_anchor()
+        elif tag == 'title':
+            self.in_title = False
+
+    def handle_data(self, data):
+        if self.skip:
+            return
+        if self.anchor is not None:
+            self.label += data[:max(0, 250 - len(self.label))]
+        if self.in_title:
+            self.title += data[:max(0, 300 - len(self.title))]
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in VOID:
+            self.handle_endtag(tag)
+
+
+def extract_tree_links(page, collect_links=True, *, link_limit=MAX_TREE_LINKS, details=False):
+    if page.mime == 'text/plain':
+        return ('', (), False) if details else ('', ())
+    base = page.url
+    # Most pages have no base element; skip a complete extra HTML parse.
+    if collect_links and re.search(r'<base\b', page.source, re.I):
+        finder = BaseFinder()
+        finder.feed(page.source)
+        finder.close()
+        base = resolve(page.url, finder.href) or page.url
+    parser = TreeLinkParser(base, collect_links, link_limit)
+    parser.feed(page.source)
+    parser.close()
+    parser.finish_anchor()
+    result = (' '.join(parser.title.split()), tuple(parser.links.items()))
+    return (*result, parser.truncated) if details else result
+
+
+@dataclass
+class TreeNode:
+    id: int
+    parent: int | None
+    url: str
+    label: str
+    depth: int
+    status: str = 'Queued'
+    title: str = ''
+    bytes: int = 0
+    elapsed: float = 0.0
+
+
+def retry_after_seconds(headers, default=30):
+    """Honor Retry-After, including HTTP dates; prevent unbounded cooldowns."""
+    value = next((v for k, v in headers if k.lower() == 'retry-after'), '')
+    try:
+        if value.strip().isdigit():
+            seconds = int(value.strip())
+        else:
+            stamp = parsedate_to_datetime(value)
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            seconds = (stamp - datetime.now(timezone.utc)).total_seconds()
+        return max(1, min(3600, seconds))
+    except (ValueError, TypeError, OverflowError):
+        return default
+
+
+def crawl_site(root, max_depth=2, max_pages=250, same_host=True, cancel=None,
+               emit=None, fetcher=fetch_page, delay=0.25, respect_robots=True,
+               workers=1, pause=None, include="", exclude="", branch_limit=0,
+               graph_limit=DEFAULT_GRAPH_EDGES, link_limit=MAX_TREE_LINKS):
+    """Bounded parallel BFS; commit results in discovery order for stable trees.
+
+    Workers fetch and extract only; the coordinator owns tree state. Each host
+    has a shared request-start interval, including redirects and robots checks.
+    In-flight aliases can require extra requests but never duplicate tree nodes.
+    """
+    if not 0 <= max_depth <= MAX_TREE_DEPTH or not 1 <= max_pages <= MAX_TREE_PAGES:
+        raise ValueError(f'Depth must be 0–{MAX_TREE_DEPTH} and page limit 1–{MAX_TREE_PAGES}.')
+    if not 0 <= delay <= 60 or not 1 <= workers <= MAX_TREE_WORKERS:
+        raise ValueError(f'Delay must be 0–60 seconds and workers 1–{MAX_TREE_WORKERS}.')
+    if not 0 <= branch_limit <= MAX_TREE_LINKS:
+        raise ValueError(f'Branch limit must be 0–{MAX_TREE_LINKS}.')
+    if not 0 <= graph_limit <= MAX_GRAPH_EDGES or not 1 <= link_limit <= MAX_TREE_LINKS:
+        raise ValueError('Invalid connection or extracted-link limit.')
+    include = tuple(x.strip().casefold() for x in include.split(',') if x.strip())
+    exclude = tuple(x.strip().casefold() for x in exclude.split(',') if x.strip())
+    def in_filter(url):
+        value = url.casefold()
+        return (not include or any(x in value for x in include)) and not any(x in value for x in exclude)
+    root = tree_url(root)
+    host = urlsplit(root).hostname
+    cancel = cancel if cancel is not None else threading.Event()
+    emit = emit or (lambda kind, payload: None)
+    nodes, seen, pending = {}, {}, deque()
+    aliases, completed = {}, set()
+    merged_ids, edges = {}, set()
+    filtered = branch_skipped = truncated_pages = 0
+    graph_capped = False
+    active = OrderedDict()
+    rules, robot_locks, host_next, host_last, host_locks = {}, {}, {}, {}, {}
+    net_lock = threading.Lock()
+    added = attempted = duplicates = skipped = errors = 0
+    capped = False
+    last_progress = 0.0
+    started = time.monotonic()
+
+    def notify(node):
+        emit('node', replace(node))
+
+    def remember(url, node_id):
+        previous = seen.get(url)
+        if previous is not None and previous != node_id:
+            aliases.get(previous, set()).discard(url)
+        seen[url] = node_id
+        aliases.setdefault(node_id, set()).add(url)
+
+    def add(parent, url, label, depth):
+        nonlocal added
+        added += 1
+        node = TreeNode(added, parent, url, label or url, depth)
+        nodes[node.id] = node
+        remember(url, node.id)
+        pending.append(node.id)
+        notify(node)
+        return node
+
+    def merge(old_id, keep_id):
+        nonlocal duplicates
+        duplicates += 1
+        for key in aliases.pop(old_id, ()):
+            seen[key] = keep_id
+            aliases.setdefault(keep_id, set()).add(key)
+        merged_ids[old_id] = keep_id
+        nodes.pop(old_id, None)
+        if old_id in active:
+            active[old_id].cancel()
+        emit('remove', old_id)
+
+    def pace(url, rule=None):
+        hostname = urlsplit(url).hostname
+        interval = delay
+        if isinstance(rule, RobotFileParser):
+            interval = max(interval, rule.crawl_delay('HTMLCopyBrowser') or 0)
+            rate = rule.request_rate('HTMLCopyBrowser')
+            if rate and rate.requests > 0:
+                interval = max(interval, rate.seconds / rate.requests)
+        # Only one waiter per host sleeps on its next request slot. This avoids
+        # waking dozens of worker threads at every interval.
+        with net_lock:
+            gate = host_locks.setdefault(hostname, threading.Lock())
+        while not gate.acquire(timeout=0.1):
+            check_cancel(cancel)
+        try:
+            while True:
+                check_cancel(cancel)
+                with net_lock:
+                    now = time.monotonic()
+                    wait = max(host_next.get(hostname, now),
+                               host_last.get(hostname, now - interval) + interval) - now
+                    if wait <= 0:
+                        host_last[hostname] = now
+                        host_next[hostname] = now + interval
+                        return
+                if cancel.wait(min(wait, 0.25)):
+                    raise Cancelled('Crawl cancelled.')
+        finally:
+            gate.release()
+
+    def allowed_by_robots(url):
+        if not respect_robots:
+            return True, None
+        p = urlsplit(url)
+        origin = (p.scheme, p.netloc)
+        with net_lock:
+            lock = robot_locks.setdefault(origin, threading.Lock())
+        # Only one worker downloads robots.txt per origin. No global lock is
+        # held during I/O; unrelated hosts can proceed independently.
+        with lock:
+            check_cancel(cancel)
+            if origin not in rules:
+                robot_url = urlunsplit((p.scheme, p.netloc, '/robots.txt', '', ''))
+                try:
+                    pace(robot_url)
+                    page = fetcher(robot_url, cancel)
+                    if page.status in (401, 403, 429) or page.status >= 500:
+                        rules[origin] = False
+                    elif 200 <= page.status < 300:
+                        parser = RobotFileParser(robot_url)
+                        parser.parse(page.source.splitlines())
+                        rules[origin] = parser
+                    else:
+                        rules[origin] = True
+                except Cancelled:
+                    raise
+                except Exception:
+                    rules[origin] = False
+            rule = rules[origin]
+        if isinstance(rule, bool):
+            return rule, None
+        return rule.can_fetch('HTMLCopyBrowser', url), rule
+
+    def fetch_node(url, depth, scope_host):
+        nonlocal attempted
+        check_cancel(cancel)
+        allowed, rule = allowed_by_robots(url)
+        if not allowed:
+            return ('skipped', 'Skipped: robots.txt or unavailable rules')
+        pace(url, rule)
+        with net_lock:
+            attempted += 1
+        try:
+            if fetcher is fetch_page:
+                def redirect_ok(target):
+                    if same_host and depth > 0 and urlsplit(target).hostname != scope_host:
+                        return False
+                    if depth > 0 and not in_filter(tree_url(target)):
+                        return False
+                    permitted, target_rule = allowed_by_robots(target)
+                    if permitted:
+                        pace(target, target_rule)
+                    return permitted
+                page = fetcher(url, cancel, redirect_ok=redirect_ok)
+            else:
+                page = fetcher(url, cancel)
+            check_cancel(cancel)
+            final = tree_url(page.url)
+            if same_host and depth > 0 and urlsplit(final).hostname != scope_host:
+                return ('skipped', 'Skipped: external redirect')
+            if depth > 0 and not in_filter(final):
+                return ('skipped', 'Skipped: URL filter')
+            if page.status in (429, 503):
+                cooldown = retry_after_seconds(page.headers)
+                hostname = urlsplit(final).hostname
+                with net_lock:
+                    host_next[hostname] = max(host_next.get(hostname, 0), time.monotonic() + cooldown)
+            title, links, truncated = '', (), False
+            if 200 <= page.status < 300:
+                title, links, truncated = extract_tree_links(page, collect_links=max_depth > 0,
+                                                            link_limit=link_limit, details=True)
+            check_cancel(cancel)
+            return ('page', (final, page.status, title, links, len(page.raw), page.elapsed, truncated))
+        except Cancelled:
+            raise
+        except Exception as exc:
+            return ('error', 'Error: ' + (str(exc) or type(exc).__name__))
+
+    def stats():
+        return {'nodes': len(nodes), 'attempted': attempted, 'scheduled': added,
+                'duplicates': duplicates, 'skipped': skipped, 'errors': errors,
+                'limit_reached': capped, 'cancelled': cancel.is_set(),
+                'elapsed': time.monotonic() - started, 'inflight': len(active),
+                'completed': len(completed), 'pending': len(pending),
+                'filtered': filtered, 'branch_skipped': branch_skipped,
+                'edges': len(edges), 'graph_capped': graph_capped, 'truncated_pages': truncated_pages}
+
+    def progress(force=False):
+        nonlocal last_progress
+        now = time.monotonic()
+        if force or now - last_progress >= 0.1:
+            last_progress = now
+            emit('progress', stats())
+
+    add(None, root, root, 0)
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='site-tree')
+    try:
+        while pending or active:
+            check_cancel(cancel)
+            # Keep at most one result per worker buffered, limiting memory.
+            while pending and len(active) < workers and not (pause is not None and pause.is_set()):
+                check_cancel(cancel)
+                node_id = pending.popleft()
+                node = nodes.get(node_id)
+                if node is None:
+                    continue
+                node.status = 'Fetching…'
+                notify(node)
+                active[node_id] = pool.submit(fetch_node, node.url, node.depth, host)
+            if not active:
+                if pause is not None and pause.is_set():
+                    progress()
+                    cancel.wait(0.1)
+                continue
+            node_id, future = next(iter(active.items()))
+            if node_id not in nodes:
+                # Already merged. Keep running futures counted against the bound.
+                if future.done():
+                    active.pop(node_id)
+                else:
+                    cancel.wait(0.02)
+                continue
+            try:
+                kind, value = future.result(timeout=0.1)
+            except FutureTimeout:
+                progress()
+                continue
+            active.pop(node_id)
+            check_cancel(cancel)
+            node = nodes[node_id]
+            if kind == 'skipped':
+                node.status = value
+                skipped += 1
+            elif kind == 'error':
+                node.status = value
+                errors += 1
+            else:
+                final, code, title, links, size, duration, truncated = value
+                truncated_pages += int(truncated)
+                other = seen.get(final)
+                if other is not None and other != node.id:
+                    if other in completed:
+                        merge(node.id, other)
+                        progress()
+                        continue
+                    # The first BFS occurrence owns the final URL and children.
+                    merge(other, node.id)
+                remember(final, node.id)
+                node.url = final
+                if node.depth == 0:
+                    host = urlsplit(final).hostname
+                node.status = f'HTTP {code}'
+                node.title = title
+                node.bytes = size
+                node.elapsed = duration
+                if not 200 <= code < 300:
+                    errors += 1
+                else:
+                    children = 0
+                    for target, label in links:
+                        check_cancel(cancel)
+                        destination = None
+                        if node.depth >= max_depth:
+                            # Terminal pages contribute known connections, not new branches.
+                            destination = seen.get(target)
+                        elif same_host and urlsplit(target).hostname != host:
+                            skipped += 1
+                        elif not in_filter(target):
+                            filtered += 1
+                        elif target in seen:
+                            duplicates += 1
+                            destination = seen[target]
+                        elif branch_limit and children >= branch_limit:
+                            branch_skipped += 1
+                        elif added >= max_pages:
+                            capped = True
+                        else:
+                            destination = add(node.id, target, label, node.depth + 1).id
+                            children += 1
+                        if destination is not None:
+                            if len(edges) < graph_limit:
+                                edges.add((node.id, destination))
+                            elif nodes[destination].parent != node.id and (node.id, destination) not in edges:
+                                graph_capped = True
+            completed.add(node.id)
+            notify(node)
+            progress()
+    except Cancelled:
+        for node in nodes.values():
+            if node.id not in completed:
+                node.status = 'Cancelled'
+                notify(node)
+        pending.clear()
+    finally:
+        for future in active.values():
+            future.cancel()
+        pool.shutdown(wait=True, cancel_futures=True)
+        active.clear()
+    # Redirect aliases are resolved once; cross-links never create extra tree nodes.
+    def survivor(node_id):
+        trail = []
+        while node_id in merged_ids:
+            trail.append(node_id)
+            node_id = merged_ids[node_id]
+        for old in trail:
+            merged_ids[old] = node_id
+        return node_id
+    graph = {(survivor(a), survivor(b)) for a, b in edges} if merged_ids else edges
+    # Always retain discovery relationships, even when the cross-link budget fills.
+    graph.update((node.parent, node.id) for node in nodes.values() if node.parent is not None)
+    result = stats()
+    result['edges'] = len(graph)
+    result['graph'] = tuple(sorted(graph))
+    emit('done', result)
+    return tuple(nodes.values()), result
+
+
+def tree_visible_ids(nodes, query, status="All", depth=None):
+    """Filter by title, link text, URL or status; retain ancestor branches."""
+    query = query.strip().casefold()
+    by_id = {node.id: node for node in nodes}
+    if not query and status == 'All' and depth is None:
+        return set(by_id), set()
+    def matches_node(node):
+        if depth is not None and node.depth != depth:
+            return False
+        state = node.status
+        if status == 'Success' and not state.startswith('HTTP 2'):
+            return False
+        if status == 'Errors' and not (state.startswith('Error:') or (state.startswith('HTTP ') and not state.startswith('HTTP 2'))):
+            return False
+        if status == 'Skipped' and not state.startswith('Skipped'):
+            return False
+        if status == 'Unfinished' and state not in ('Queued', 'Fetching…', 'Cancelled'):
+            return False
+        field, sep, term = query.partition(':')
+        fields = {'url': node.url, 'title': node.title, 'link': node.label, 'status': node.status}
+        if sep and field in fields:
+            return term.strip() in fields[field].casefold()
+        return query in ' '.join((node.title, node.label, node.url, node.status)).casefold()
+    matches = {node.id for node in by_id.values() if matches_node(node)}
+    visible = set(matches)
+    for node_id in matches:
+        parent = by_id[node_id].parent
+        while parent is not None and parent not in visible and parent in by_id:
+            visible.add(parent)
+            parent = by_id[parent].parent
+    return visible, matches
+
+
+def export_site_tree(path, nodes):
+    by_id = {node.id: node for node in nodes}
+    with Path(path).open('w', encoding='utf-8-sig', newline='') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(['Depth', 'Title', 'Link text', 'URL', 'Parent URL', 'Status', 'HTML bytes', 'Fetch seconds'])
+        for node in by_id.values():
+            parent = by_id.get(node.parent)
+            # Avoid spreadsheet formula injection from remote HTML titles/labels.
+            row = [node.depth, node.title, node.label, node.url, parent.url if parent else '', node.status, node.bytes, round(node.elapsed, 3)]
+            writer.writerow([("'" + v if isinstance(v, str) and v.lstrip().startswith(('=', '+', '-', '@')) else v) for v in row])
+
+
+def save_tree_archive(path, nodes, graph):
+    """Write incrementally and atomically; optional .json.gz compression."""
+    path = Path(path)
+    tmp = None
+    total = 0
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as raw:
+            tmp = Path(raw.name)
+            stream = gzip.GzipFile(fileobj=raw, mode='wb', compresslevel=3) if path.suffix.lower() == '.gz' else raw
+            try:
+                def write(text):
+                    nonlocal total
+                    block = text.encode('utf-8')
+                    total += len(block)
+                    if total > MAX_TREE_FILE:
+                        raise ValueError('Tree archive exceeds 512 MiB uncompressed.')
+                    stream.write(block)
+                def records(items, convert):
+                    for i, item in enumerate(items):
+                        if i:
+                            write(',')
+                        write(json.dumps(convert(item), ensure_ascii=False, allow_nan=False, separators=(',', ':')))
+                write('{"format":"html-copy-site-tree","version":1,"nodes":[')
+                records(nodes, asdict)
+                write('],"edges":[')
+                records(graph, lambda edge: edge)
+                write(']}')
+            finally:
+                if stream is not raw:
+                    stream.close()
+        tmp.replace(path)
+    finally:
+        if tmp is not None and tmp.exists():
+            tmp.unlink()
+
+
+def load_tree_archive(path):
+    with Path(path).open('rb') as stream:
+        compressed = stream.read(2) == b'\x1f\x8b'
+        stream.seek(0)
+        if compressed:
+            with gzip.GzipFile(fileobj=stream) as decoded:
+                raw = decoded.read(MAX_TREE_FILE + 1)
+        else:
+            raw = stream.read(MAX_TREE_FILE + 1)
+    if len(raw) > MAX_TREE_FILE:
+        raise ValueError('Tree archive exceeds 512 MiB uncompressed.')
+    data = json.loads(raw)
+    del raw
+    if not isinstance(data, dict) or data.get('format') != 'html-copy-site-tree' or data.get('version') != 1:
+        raise ValueError('Unsupported site tree archive.')
+    records, edges = data.get('nodes'), data.get('edges')
+    if not isinstance(records, list) or not 1 <= len(records) <= MAX_TREE_PAGES or not isinstance(edges, list) or len(edges) > MAX_GRAPH_EDGES + MAX_TREE_PAGES:
+        raise ValueError('Invalid archive size or structure.')
+    by_id, urls = {}, set()
+    for r in records:
+        if not isinstance(r, dict):
+            raise ValueError('Invalid tree node.')
+        try:
+            n = TreeNode(**r)
+            if type(n.id) is not int or n.id <= 0 or n.id in by_id or type(n.depth) is not int or not 0 <= n.depth <= MAX_TREE_DEPTH:
+                raise ValueError('Invalid node ID or depth.')
+            if not all(isinstance(v, str) for v in (n.url, n.label, n.title, n.status)):
+                raise ValueError('Invalid node text.')
+            if tree_url(n.url) != n.url or n.url in urls:
+                raise ValueError('Invalid or duplicate URL.')
+            if type(n.bytes) is not int or not 0 <= n.bytes <= MAX_BYTES or type(n.elapsed) not in (int, float) or not 0 <= n.elapsed < float('inf'):
+                raise ValueError('Invalid page metrics.')
+            if n.parent is None:
+                if by_id or n.depth != 0:
+                    raise ValueError('Invalid tree root.')
+            elif type(n.parent) is not int or n.parent not in by_id or n.depth != by_id[n.parent].depth + 1:
+                raise ValueError('Invalid parent relationship.')
+        except (TypeError, KeyError) as exc:
+            raise ValueError('Invalid tree node.') from exc
+        by_id[n.id] = n
+        urls.add(n.url)
+    graph = set()
+    for edge in edges:
+        if not isinstance(edge, list) or len(edge) != 2 or any(type(x) is not int or x not in by_id for x in edge):
+            raise ValueError('Invalid graph edge.')
+        graph.add(tuple(edge))
+    graph.update((n.parent, n.id) for n in by_id.values() if n.parent is not None)
+    return tuple(by_id.values()), tuple(sorted(graph))
+
+
+def graph_connections(graph, node_id):
+    """Graph is sorted by source; outgoing is a binary-search range."""
+    start = bisect_left(graph, (node_id, -1))
+    end = bisect_right(graph, (node_id, sys.maxsize))
+    outgoing = [graph[i][1] for i in range(start, end)]
+    incoming = [a for a, b in graph if b == node_id]
+    return incoming, outgoing
+
+
+def export_graph_csv(path, nodes, graph):
+    by_id = {n.id: n for n in nodes}
+    with Path(path).open('w', encoding='utf-8-sig', newline='') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(['Source URL', 'Destination URL', 'Relationship'])
+        for a, b in graph:
+            if a in by_id and b in by_id:
+                writer.writerow([by_id[a].url, by_id[b].url, 'Branch' if by_id[b].parent == a else 'Cross-link'])
+
+
 def run_gui():
     try:
         from PySide6.QtCore import Qt, QTimer, QUrl, Signal, QSettings
@@ -699,7 +1349,7 @@ def run_gui():
             QColor, QPalette, QActionGroup)
         from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
             QPushButton, QLineEdit, QCheckBox, QLabel, QTabWidget, QPlainTextEdit, QTreeWidget,
-            QTreeWidgetItem, QHeaderView, QFileDialog, QMessageBox, QProgressBar, QInputDialog)
+            QTreeWidgetItem, QHeaderView, QFileDialog, QMessageBox, QProgressBar, QInputDialog, QSpinBox, QComboBox, QDialog)
         from PySide6.QtWebEngineCore import (QWebEnginePage, QWebEngineProfile, QWebEngineSettings,
             QWebEngineUrlRequestInterceptor, QWebEngineUrlRequestInfo, QWebEngineLoadingInfo)
         from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -739,7 +1389,7 @@ def run_gui():
             QPushButton:pressed { background: %(selection)s; color: white; }
             QPushButton:disabled { color: %(disabled)s; background: %(window)s; }
             QPushButton#primary { background: %(accent)s; color: white; border-color: %(accent)s; }
-            QLineEdit, QPlainTextEdit, QTreeWidget, QComboBox, QListView {
+            QLineEdit, QPlainTextEdit, QTreeWidget, QComboBox, QListView, QSpinBox {
                 background: %(field)s; color: %(text)s; border: 1px solid %(border)s;
                 border-radius: 4px; selection-background-color: %(selection)s; selection-color: white;
             }
@@ -829,7 +1479,7 @@ def run_gui():
             self.serial = 0
             self.render_url = ''
             self.rendering = False
-            self.setWindowTitle('HTML Copy Browser 4.0')
+            self.setWindowTitle('HTML Copy Browser 8.0')
             self.resize(1250, 850)
             self.setMinimumSize(720, 480)
             root = QWidget()
@@ -848,6 +1498,7 @@ def run_gui():
             self.address.returnPressed.connect(self.go)
             bar.addWidget(self.address, 1)
             self.button(bar, 'Fetch HTML', self.go).setObjectName('primary')
+            self.button(bar, 'Site tree', self.show_tree, 'Explore links recursively (Ctrl+Shift+T)')
             row = QHBoxLayout()
             layout.addLayout(row)
             self.assets = QCheckBox('Load external CSS and images')
@@ -876,6 +1527,10 @@ def run_gui():
             nav = self.menuBar().addMenu('Navigation')
             nav.addAction('History…', self.show_history)
             nav.addAction('Clear history and cache', self.clear_history)
+            self.reuse_cache = nav.addAction('Reuse cached pages when navigating')
+            self.reuse_cache.setCheckable(True)
+            self.reuse_cache.setChecked(preferences.value('reuse_cache', False, type=bool))
+            self.reuse_cache.toggled.connect(lambda checked: preferences.setValue('reuse_cache', checked))
             nav.addAction('Bookmark this page', self.add_bookmark)
             nav.addAction('Open bookmark…', self.open_bookmark)
             nav.addAction('Remove bookmark…', self.remove_bookmark)
@@ -969,6 +1624,7 @@ def run_gui():
             self.info_view = QPlainTextEdit()
             self.info_view.setReadOnly(True)
             self.tabs.addTab(self.info_view, 'Page info')
+            self.build_tree_tab()
             self.tabs.currentChanged.connect(self.tab_changed)
             self.status = QLabel('Ready. Enter a URL to start.')
             self.status.setWordWrap(True)
@@ -982,7 +1638,7 @@ def run_gui():
                                 ('Ctrl+D', self.add_bookmark), ('Ctrl+H', self.show_history), ('Ctrl+N', self.new_window),
                                 ('Ctrl++', lambda: self.zoom(0.1)), ('Ctrl+-', lambda: self.zoom(-0.1)),
                                 ('Ctrl+Shift+D', lambda: set_ui_theme(not self.dark_action.isChecked())),
-                                ('F3', self.find_text), ('Shift+F3', lambda: self.find_text(True))]:
+                                ('Ctrl+Shift+T', self.show_tree), ('F3', self.find_text), ('Shift+F3', lambda: self.find_text(True))]:
                 shortcut = QShortcut(QKeySequence(key), self)
                 shortcut.activated.connect(action)
                 self.shortcuts.append(shortcut)
@@ -990,6 +1646,571 @@ def run_gui():
             self.timer.timeout.connect(self.poll)
             self.timer.start(60)
             self.update_buttons()
+
+        def build_tree_tab(self):
+            self.tree_panel = QWidget()
+            outer = QVBoxLayout(self.tree_panel)
+            row = QHBoxLayout()
+            outer.addLayout(row)
+            row.addWidget(QLabel('Start URL:'))
+            self.tree_address = QLineEdit()
+            self.tree_address.setPlaceholderText('Enter a website to explore')
+            self.tree_address.returnPressed.connect(self.start_tree)
+            row.addWidget(self.tree_address, 1)
+            self.button(row, 'Use current page', self.tree_use_current)
+            options = QHBoxLayout()
+            outer.addLayout(options)
+            options.addWidget(QLabel('Max depth:'))
+            self.tree_depth = QSpinBox()
+            self.tree_depth.setRange(0, MAX_TREE_DEPTH)
+            self.tree_depth.setValue(preferences.value('tree_depth', 2, type=int))
+            self.tree_depth.setToolTip('Root = depth 0; its links = depth 1.')
+            options.addWidget(self.tree_depth)
+            options.addWidget(QLabel('Max pages:'))
+            self.tree_limit = QSpinBox()
+            self.tree_limit.setRange(1, MAX_TREE_PAGES)
+            self.tree_limit.setGroupSeparatorShown(True)
+            self.tree_limit.setValue(preferences.value('tree_limit', 250, type=int))
+            self.tree_limit.setToolTip('Maximum discovered URL slots, including the root and failed or merged URLs.')
+            options.addWidget(self.tree_limit)
+            self.tree_same_host = QCheckBox('Same hostname only')
+            self.tree_same_host.setChecked(preferences.value('tree_same_host', True, type=bool))
+            self.tree_same_host.setToolTip('Untick to follow links across websites.')
+            options.addWidget(self.tree_same_host)
+            self.tree_robots = QCheckBox('Respect robots.txt')
+            self.tree_robots.setChecked(True)
+            options.addWidget(self.tree_robots)
+            options.addStretch()
+            options = QHBoxLayout()
+            outer.addLayout(options)
+            options.addWidget(QLabel('Parallel requests:'))
+            self.tree_workers = QSpinBox()
+            self.tree_workers.setRange(1, MAX_TREE_WORKERS)
+            self.tree_workers.setValue(preferences.value('tree_workers', 4, type=int))
+            self.tree_workers.setToolTip('Concurrent page downloads. Use fewer on slow or rate-limited websites.')
+            options.addWidget(self.tree_workers)
+            options.addWidget(QLabel('Host interval (ms):'))
+            self.tree_delay = QSpinBox()
+            self.tree_delay.setRange(100, 60000)
+            self.tree_delay.setSingleStep(100)
+            self.tree_delay.setValue(preferences.value('tree_delay', 250, type=int))
+            self.tree_delay.setToolTip('Minimum interval between request starts to the same hostname; robots rules may increase it.')
+            options.addWidget(self.tree_delay)
+            options.addStretch()
+            self.tree_start = self.button(options, 'Build tree', self.start_tree)
+            self.tree_start.setObjectName('primary')
+            self.tree_stop = self.button(options, 'Stop crawl', self.stop_tree)
+            self.tree_stop.setEnabled(False)
+            self.tree_pause_button = self.button(options, 'Pause', self.toggle_tree_pause)
+            self.tree_pause_button.setEnabled(False)
+            filters = QHBoxLayout()
+            outer.addLayout(filters)
+            self.tree_include = QLineEdit()
+            self.tree_include.setPlaceholderText('Include URL substrings (comma-separated)')
+            self.tree_exclude = QLineEdit()
+            self.tree_exclude.setPlaceholderText('Exclude URL substrings (comma-separated)')
+            filters.addWidget(self.tree_include, 1)
+            filters.addWidget(self.tree_exclude, 1)
+            filters.addWidget(QLabel('New children/page:'))
+            self.tree_branch_limit = QSpinBox()
+            self.tree_branch_limit.setRange(0, MAX_TREE_LINKS)
+            self.tree_branch_limit.setValue(preferences.value('tree_branch_limit', 0, type=int))
+            self.tree_branch_limit.setSpecialValueText('No extra cap')
+            self.tree_branch_limit.setToolTip('Limit new child nodes per page; already-known cross-links still count as connections.')
+            filters.addWidget(self.tree_branch_limit)
+            budgets = QHBoxLayout()
+            outer.addLayout(budgets)
+            budgets.addWidget(QLabel('Links scanned/page:'))
+            self.tree_link_limit = QSpinBox()
+            self.tree_link_limit.setRange(1, MAX_TREE_LINKS)
+            self.tree_link_limit.setValue(preferences.value('tree_link_limit', 10000, type=int))
+            self.tree_link_limit.setGroupSeparatorShown(True)
+            budgets.addWidget(self.tree_link_limit)
+            budgets.addWidget(QLabel('Connection budget:'))
+            self.tree_graph_limit = QSpinBox()
+            self.tree_graph_limit.setRange(0, MAX_GRAPH_EDGES)
+            self.tree_graph_limit.setSingleStep(100000)
+            self.tree_graph_limit.setGroupSeparatorShown(True)
+            self.tree_graph_limit.setValue(preferences.value('tree_graph_limit', DEFAULT_GRAPH_EDGES, type=int))
+            self.tree_graph_limit.setToolTip('Discovery branches are always retained, even when the connection budget is full.')
+            budgets.addWidget(self.tree_graph_limit)
+            budgets.addStretch()
+            search = QHBoxLayout()
+            outer.addLayout(search)
+            self.tree_search = QLineEdit()
+            self.tree_search.setPlaceholderText('Search… or url:, title:, link:, status:')
+            self.tree_search.setClearButtonEnabled(True)
+            search.addWidget(self.tree_search, 1)
+            self.tree_filter_timer = QTimer(self)
+            self.tree_filter_timer.setSingleShot(True)
+            self.tree_filter_timer.setInterval(250)
+            self.tree_filter_timer.timeout.connect(self.filter_tree)
+            self.tree_search.textChanged.connect(lambda _: self.tree_filter_timer.start())
+            self.tree_status_filter = QComboBox()
+            self.tree_status_filter.addItems(['All', 'Success', 'Errors', 'Skipped', 'Unfinished'])
+            self.tree_status_filter.currentTextChanged.connect(lambda _: self.tree_filter_timer.start())
+            search.addWidget(self.tree_status_filter)
+            self.tree_depth_filter = QSpinBox()
+            self.tree_depth_filter.setRange(-1, MAX_TREE_DEPTH)
+            self.tree_depth_filter.setValue(-1)
+            self.tree_depth_filter.setSpecialValueText('Any depth')
+            self.tree_depth_filter.valueChanged.connect(lambda _: self.tree_filter_timer.start())
+            search.addWidget(self.tree_depth_filter)
+            self.tree_search.returnPressed.connect(self.next_tree_match)
+            self.button(search, 'Next match', self.next_tree_match)
+            self.tree_match_label = QLabel('0 pages')
+            search.addWidget(self.tree_match_label)
+            self.button(search, 'Expand all', self.expand_tree)
+            self.button(search, 'Collapse all', lambda: self.site_tree.collapseAll())
+            self.site_tree = QTreeWidget()
+            self.site_tree.setHeaderLabels(['Page title / link text', 'URL', 'Depth', 'Status', 'KiB', 'Seconds'])
+            self.site_tree.setUniformRowHeights(True)
+            self.site_tree.setAlternatingRowColors(True)
+            self.site_tree.setColumnWidth(0, 315)
+            self.site_tree.setColumnWidth(1, 425)
+            self.site_tree.setColumnWidth(2, 65)
+            self.site_tree.header().setStretchLastSection(True)
+            self.site_tree.itemActivated.connect(lambda item, col: self.open_tree_selected())
+            outer.addWidget(self.site_tree, 1)
+            tools = QHBoxLayout()
+            outer.addLayout(tools)
+            self.button(tools, 'Open selected page', self.open_tree_selected)
+            self.button(tools, 'Copy URL', self.copy_tree_selected)
+            self.button(tools, 'Connections', self.show_tree_connections)
+            self.button(tools, 'Export CSV', self.save_tree)
+            self.button(tools, 'Save tree', self.save_tree_session)
+            self.button(tools, 'Load tree', self.load_tree_session)
+            self.button(tools, 'Export edges', self.save_tree_edges)
+            tools.addStretch()
+            self.tree_progress = QProgressBar()
+            self.tree_progress.setRange(0, 1)
+            self.tree_progress.setValue(0)
+            self.tree_progress.setTextVisible(False)
+            self.tree_progress.hide()
+            outer.addWidget(self.tree_progress)
+            self.tree_status = QLabel('Ready. Depth 0 = root; each level follows the preceding page’s links. Only HTML links are explored.')
+            self.tree_status.setTextFormat(Qt.TextFormat.PlainText)
+            self.tree_status.setWordWrap(True)
+            outer.addWidget(self.tree_status)
+            self.tree_results = queue.Queue(maxsize=TREE_EVENT_BUFFER)
+            self.tree_closed = threading.Event()
+            self.tree_token = None
+            self.tree_thread = None
+            self.tree_nodes = {}
+            self.tree_items = {}
+            self.tree_graph = ()
+            self.tree_matches = set()
+            self.tree_pause = threading.Event()
+            self.tree_tab_index = self.tabs.addTab(self.tree_panel, 'Site tree')
+
+        def tree_use_current(self):
+            value = self.current.url if self.current else self.address.text().strip()
+            if value:
+                self.tree_address.setText(value)
+
+        def show_tree(self):
+            self.tabs.setCurrentWidget(self.tree_panel)
+            if not self.tree_address.text().strip():
+                self.tree_use_current()
+            self.tree_address.setFocus()
+
+        def start_tree(self):
+            if self.tree_token is not None:
+                return
+            try:
+                root = tree_url(self.tree_address.text())
+            except (ValueError, UnicodeError) as exc:
+                self.tree_status.setText(str(exc))
+                return
+            self.tree_address.setText(root)
+            depth = self.tree_depth.value()
+            limit = self.tree_limit.value()
+            same_host = self.tree_same_host.isChecked()
+            robots = self.tree_robots.isChecked()
+            workers = self.tree_workers.value()
+            delay = self.tree_delay.value() / 1000
+            include, exclude = self.tree_include.text(), self.tree_exclude.text()
+            branch_limit = self.tree_branch_limit.value()
+            link_limit = self.tree_link_limit.value()
+            graph_limit = self.tree_graph_limit.value()
+            self.tree_pause = threading.Event()
+            pause = self.tree_pause
+            preferences.setValue('tree_depth', depth)
+            preferences.setValue('tree_limit', limit)
+            preferences.setValue('tree_same_host', same_host)
+            preferences.setValue('tree_branch_limit', branch_limit)
+            preferences.setValue('tree_link_limit', link_limit)
+            preferences.setValue('tree_graph_limit', graph_limit)
+            preferences.setValue('tree_workers', workers)
+            preferences.setValue('tree_delay', self.tree_delay.value())
+            self.tree_filter_timer.stop()
+            self.site_tree.clear()
+            self.tree_nodes.clear()
+            self.tree_items.clear()
+            self.set_tree_graph(())
+            self.tree_matches.clear()
+            self.tree_search.clear()
+            self.tree_status_filter.setCurrentIndex(0)
+            self.tree_depth_filter.setValue(-1)
+            self.tree_match_label.setText('0 pages')
+            token = threading.Event()
+            self.tree_token = token
+            outbox = self.tree_results
+            closed = self.tree_closed
+            self.tree_start.setEnabled(False)
+            self.tree_stop.setEnabled(True)
+            self.tree_pause_button.setText('Pause')
+            self.tree_pause_button.setEnabled(True)
+            self.tree_progress.setRange(0, 0)
+            self.tree_progress.show()
+            self.tree_status.setText('Starting site crawl…')
+
+            def publish(kind, value):
+                # Backpressure keeps a fast crawler from creating an unbounded
+                # GUI event backlog. Closing the window releases the producer.
+                while not closed.is_set():
+                    try:
+                        outbox.put((kind, value), timeout=0.1)
+                        return
+                    except queue.Full:
+                        if kind == 'progress':
+                            return
+            def worker():
+                try:
+                    crawl_site(root, depth, limit, same_host, token, publish,
+                               respect_robots=robots, workers=workers, delay=delay,
+                               pause=pause, include=include, exclude=exclude, branch_limit=branch_limit,
+                               graph_limit=graph_limit, link_limit=link_limit)
+                except Exception as exc:
+                    publish('fatal', str(exc) or type(exc).__name__)
+            self.tree_thread = threading.Thread(target=worker, daemon=True)
+            self.tree_thread.start()
+
+        def toggle_tree_pause(self):
+            if self.tree_token is None or self.tree_token.is_set():
+                return
+            if self.tree_pause.is_set():
+                self.tree_pause.clear()
+                self.tree_pause_button.setText('Pause')
+                self.tree_status.setText('Resuming crawl…')
+            else:
+                self.tree_pause.set()
+                self.tree_pause_button.setText('Resume')
+                self.tree_status.setText('Paused — active requests can finish.')
+
+        def stop_tree(self):
+            if self.tree_token is not None:
+                self.tree_token.set()
+                self.tree_pause_button.setEnabled(False)
+                self.tree_stop.setEnabled(False)
+                self.tree_status.setText('Stopping crawl. A pending network request may take time to finish…')
+
+        def upsert_tree_node(self, node):
+            previous = self.tree_nodes.get(node.id)
+            self.tree_nodes[node.id] = node
+            item = self.tree_items.get(node.id)
+            if item is None:
+                parent = self.tree_items.get(node.parent)
+                item = QTreeWidgetItem(parent if parent is not None else self.site_tree)
+                self.tree_items[node.id] = item
+                item.setData(0, Qt.ItemDataRole.UserRole, node.id)
+                if node.depth == 0:
+                    item.setExpanded(True)
+            if previous is None or (previous.title, previous.label) != (node.title, node.label):
+                item.setText(0, node.title or node.label)
+                item.setToolTip(0, node.title + ('\nLink: ' + node.label if node.label else ''))
+            if previous is None or previous.url != node.url:
+                item.setText(1, node.url)
+                item.setToolTip(1, node.url)
+            if previous is None:
+                item.setText(2, str(node.depth))
+            if previous is None or previous.status != node.status:
+                item.setText(3, node.status)
+                item.setToolTip(3, node.status)
+            if previous is None or (previous.bytes, previous.elapsed) != (node.bytes, node.elapsed):
+                item.setText(4, f'{node.bytes / 1024:.1f}' if node.bytes else '')
+                item.setText(5, f'{node.elapsed:.2f}' if node.elapsed else '')
+
+        def poll_tree(self):
+            if self.tree_results.empty():
+                return
+            changed = False
+            deadline = time.monotonic() + 0.012
+            # Bound work per tick so a large burst of links cannot freeze the GUI.
+            self.site_tree.setUpdatesEnabled(False)
+            try:
+                for _ in range(500):
+                    if time.monotonic() >= deadline:
+                        break
+                    try:
+                        kind, value = self.tree_results.get_nowait()
+                    except queue.Empty:
+                        break
+                    if kind == 'node':
+                        self.upsert_tree_node(value)
+                        changed = True
+                    elif kind == 'remove':
+                        item = self.tree_items.pop(value, None)
+                        self.tree_nodes.pop(value, None)
+                        if item is not None:
+                            parent = item.parent()
+                            if parent is None:
+                                self.site_tree.takeTopLevelItem(self.site_tree.indexOfTopLevelItem(item))
+                            else:
+                                parent.removeChild(item)
+                        changed = True
+                    elif kind in ('progress', 'done'):
+                        s = value
+                        text = (f"{s['nodes']:,} unique nodes | {s['attempted']:,} fetched/attempted | "
+                                f"{s['duplicates']:,} duplicates ignored | {s['skipped']:,} skipped | {s['errors']:,} errors | "
+                                f"{s['elapsed']:.1f}s | {s['attempted']/max(s['elapsed'], 0.001):.1f} pages/s | "
+                                f"{s['edges']:,} connections | {s['filtered'] + s['branch_skipped']:,} filtered | "
+                                f"{s['pending']} queued / {s['inflight']} active")
+                        if s['truncated_pages']:
+                            text += f" | {s['truncated_pages']:,} link-limited pages"
+                        if kind == 'done':
+                            self.set_tree_graph(s['graph'])
+                            if s['graph_capped']:
+                                text += ' | Cross-link budget reached'
+                            prefix = 'Stopped' if s['cancelled'] else 'Finished'
+                            if s['limit_reached']:
+                                prefix += ' (page limit reached)'
+                            self.tree_status.setText(prefix + ' — ' + text)
+                            self.finish_tree()
+                        elif self.tree_token is not None and not self.tree_token.is_set():
+                            self.tree_progress.setRange(0, max(1, s['nodes']))
+                            self.tree_progress.setValue(min(s['completed'], s['nodes']))
+                            self.tree_status.setText(('Paused — ' if self.tree_pause.is_set() else 'Crawling — ') + text)
+                    elif kind == 'fatal':
+                        self.tree_status.setText('Crawl failed: ' + value)
+                        self.finish_tree()
+            finally:
+                self.site_tree.setUpdatesEnabled(True)
+            if changed:
+                if self.tree_filter_active():
+                    if not self.tree_filter_timer.isActive():
+                        self.tree_filter_timer.start(1000 if len(self.tree_nodes) > 20000 else 250)
+                else:
+                    self.tree_match_label.setText(f'{len(self.tree_nodes):,} pages')
+
+        def finish_tree(self):
+            self.tree_token = None
+            self.tree_thread = None
+            self.tree_start.setEnabled(True)
+            self.tree_stop.setEnabled(False)
+            self.tree_pause_button.setEnabled(False)
+            self.tree_pause_button.setText('Pause')
+            self.tree_progress.hide()
+
+        def expand_tree(self):
+            if len(self.tree_nodes) > 10000:
+                if QMessageBox.question(self, 'Large tree', 'Expanding every branch may slow down the interface. Continue?') != QMessageBox.StandardButton.Yes:
+                    return
+            self.site_tree.expandAll()
+
+        def tree_filter_active(self):
+            return bool(self.tree_search.text().strip() or self.tree_status_filter.currentIndex() or self.tree_depth_filter.value() >= 0)
+
+        def filter_tree(self, *_):
+            query = self.tree_search.text().strip()
+            depth = self.tree_depth_filter.value()
+            visible, matches = tree_visible_ids(self.tree_nodes.values(), query, self.tree_status_filter.currentText(), None if depth < 0 else depth)
+            self.tree_matches = matches
+            active = self.tree_filter_active()
+            parents = {self.tree_nodes[n].parent for n in visible} if active else set()
+            self.site_tree.setUpdatesEnabled(False)
+            try:
+                for node_id, item in self.tree_items.items():
+                    hidden = node_id not in visible
+                    if item.isHidden() != hidden:
+                        item.setHidden(hidden)
+                    if node_id in parents and not item.isExpanded():
+                        item.setExpanded(True)
+            finally:
+                self.site_tree.setUpdatesEnabled(True)
+            self.tree_match_label.setText(f'{len(matches):,} matches / {len(self.tree_nodes):,} pages' if active else f'{len(self.tree_nodes):,} pages')
+
+        def next_tree_match(self):
+            self.tree_filter_timer.stop()
+            self.filter_tree()
+            ids = sorted(self.tree_matches)
+            if not ids:
+                return
+            node = self.selected_tree_node()
+            current = node.id if node else 0
+            target = next((i for i in ids if i > current), ids[0])
+            item = self.tree_items[target]
+            self.site_tree.setCurrentItem(item)
+            self.site_tree.scrollToItem(item)
+
+        def set_tree_graph(self, graph):
+            self.tree_graph = tuple(graph)  # sorted by crawl/archive loader
+
+        def show_tree_connections(self):
+            node = self.selected_tree_node()
+            if node is None:
+                return
+            if self.tree_token is not None:
+                self.tree_status.setText('Connections are available after the crawl finishes or is stopped.')
+                return
+            dialog = QDialog(self)
+            dialog.setWindowTitle('Connections — ' + (node.title or node.url)[:100])
+            dialog.resize(950, 520)
+            layout = QVBoxLayout(dialog)
+            label = QLabel(node.url)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+            layout.addWidget(label)
+            table = QTreeWidget()
+            table.setUniformRowHeights(True)
+            table.setHeaderLabels(['Direction', 'Page', 'URL'])
+            table.setColumnWidth(0, 120)
+            table.setColumnWidth(1, 260)
+            layout.addWidget(table)
+            incoming, outgoing = graph_connections(self.tree_graph, node.id)
+            controls = QHBoxLayout()
+            layout.addLayout(controls)
+            search = QLineEdit()
+            search.setPlaceholderText('Filter connections by title or URL')
+            controls.addWidget(search, 1)
+            direction = QComboBox()
+            direction.addItems(['Incoming', 'Outgoing'])
+            controls.addWidget(direction)
+            page_number = QSpinBox()
+            page_number.setRange(1, 1)
+            controls.addWidget(QLabel('Page:'))
+            controls.addWidget(page_number)
+            count_label = QLabel()
+            controls.addWidget(count_label)
+            filtered = []
+            def show_page(*_):
+                table.clear()
+                start = (page_number.value() - 1) * CONNECTION_PAGE_SIZE
+                for target in filtered[start:start + CONNECTION_PAGE_SIZE]:
+                    other = self.tree_nodes[target]
+                    item = QTreeWidgetItem(table, [direction.currentText(), other.title or other.label, other.url])
+                    item.setData(0, Qt.ItemDataRole.UserRole, target)
+                count_label.setText(f'{len(filtered):,} matches')
+            def refilter(*_):
+                query = search.text().strip().casefold()
+                ids = incoming if direction.currentIndex() == 0 else outgoing
+                filtered[:] = [i for i in ids if i in self.tree_nodes and (not query or query in
+                               (self.tree_nodes[i].title + ' ' + self.tree_nodes[i].label + ' ' + self.tree_nodes[i].url).casefold())]
+                page_number.blockSignals(True)
+                page_number.setRange(1, max(1, (len(filtered) + CONNECTION_PAGE_SIZE - 1) // CONNECTION_PAGE_SIZE))
+                page_number.setValue(1)
+                page_number.blockSignals(False)
+                show_page()
+            timer = QTimer(dialog)
+            timer.setSingleShot(True)
+            timer.setInterval(250)
+            timer.timeout.connect(refilter)
+            search.textChanged.connect(lambda _: timer.start())
+            direction.currentIndexChanged.connect(refilter)
+            page_number.valueChanged.connect(show_page)
+            direction.setCurrentIndex(1 if outgoing else 0)
+            refilter()
+            def jump(item, column):
+                target = item.data(0, Qt.ItemDataRole.UserRole)
+                if target in self.tree_items:
+                    self.tree_search.clear()
+                    self.tree_status_filter.setCurrentIndex(0)
+                    self.tree_depth_filter.setValue(-1)
+                    self.filter_tree()
+                    item = self.tree_items[target]
+                    parent = item.parent()
+                    while parent is not None:
+                        parent.setExpanded(True)
+                        parent = parent.parent()
+                    self.site_tree.setCurrentItem(item)
+                    self.site_tree.scrollToItem(item)
+                    dialog.accept()
+            table.itemActivated.connect(jump)
+            dialog.exec()
+
+        def save_tree_session(self):
+            if self.tree_token is not None or not self.tree_nodes:
+                self.tree_status.setText('Finish or stop a crawl before saving its tree.')
+                return
+            path, _ = QFileDialog.getSaveFileName(self, 'Save site tree', 'site_tree.json.gz', 'Compressed tree (*.json.gz);;JSON tree (*.json)')
+            if path:
+                try:
+                    save_tree_archive(path, self.tree_nodes.values(), self.tree_graph)
+                    self.tree_status.setText('Saved tree: ' + path)
+                except (OSError, ValueError) as exc:
+                    QMessageBox.warning(self, 'Save failed', str(exc))
+
+        def load_tree_session(self):
+            if self.tree_token is not None:
+                self.tree_status.setText('Finish or stop the current crawl first.')
+                return
+            path, _ = QFileDialog.getOpenFileName(self, 'Load site tree', '', 'Tree archives (*.json *.json.gz)')
+            if not path:
+                return
+            try:
+                nodes, graph = load_tree_archive(path)
+            except (OSError, ValueError, UnicodeError, RecursionError, EOFError) as exc:
+                QMessageBox.warning(self, 'Load failed', str(exc))
+                return
+            self.tree_filter_timer.stop()
+            self.tree_search.clear()
+            self.tree_status_filter.setCurrentIndex(0)
+            self.tree_depth_filter.setValue(-1)
+            self.site_tree.setUpdatesEnabled(False)
+            try:
+                self.site_tree.clear()
+                self.tree_nodes.clear()
+                self.tree_items.clear()
+                for node in nodes:
+                    self.upsert_tree_node(node)
+                self.set_tree_graph(graph)
+            finally:
+                self.site_tree.setUpdatesEnabled(True)
+            self.tree_address.setText(nodes[0].url)
+            self.filter_tree()
+            self.tree_status.setText(f'Loaded {len(nodes):,} pages and {len(graph):,} connections (offline).')
+
+        def save_tree_edges(self):
+            if self.tree_token is not None or not self.tree_nodes:
+                self.tree_status.setText('Finish or stop a crawl before exporting connections.')
+                return
+            path, _ = QFileDialog.getSaveFileName(self, 'Export graph edges', 'site_edges.csv', 'CSV (*.csv)')
+            if path:
+                try:
+                    export_graph_csv(path, self.tree_nodes.values(), self.tree_graph)
+                    self.tree_status.setText('Exported connections: ' + path)
+                except (OSError, ValueError) as exc:
+                    QMessageBox.warning(self, 'Export failed', str(exc))
+
+        def selected_tree_node(self):
+            item = self.site_tree.currentItem()
+            if item is not None and not item.isHidden():
+                return self.tree_nodes.get(item.data(0, Qt.ItemDataRole.UserRole))
+            return None
+
+        def open_tree_selected(self):
+            node = self.selected_tree_node()
+            if node is not None:
+                self.tabs.setCurrentIndex(0)
+                self.navigate(node.url)
+
+        def copy_tree_selected(self):
+            node = self.selected_tree_node()
+            if node is not None:
+                QApplication.clipboard().setText(node.url)
+                self.tree_status.setText('Selected URL copied to clipboard.')
+
+        def save_tree(self):
+            if not self.tree_nodes:
+                self.tree_status.setText('Build a site tree first.')
+                return
+            path, _ = QFileDialog.getSaveFileName(self, 'Export site tree', 'site_tree.csv', 'CSV (*.csv)')
+            if path:
+                try:
+                    export_site_tree(path, self.tree_nodes.values())
+                    self.tree_status.setText('Tree exported: ' + path)
+                except (OSError, ValueError) as exc:
+                    QMessageBox.warning(self, 'Export failed', str(exc))
 
         def button(self, layout, text, callback, tooltip=None):
             button = QPushButton(text)
@@ -1004,7 +2225,7 @@ def run_gui():
             self.address.selectAll()
 
         def focus_find(self):
-            field = self.filter if self.tabs.currentIndex() == 2 else self.find
+            field = self.tree_search if self.tabs.currentWidget() is self.tree_panel else (self.filter if self.tabs.currentIndex() == 2 else self.find)
             field.setFocus()
             field.selectAll()
 
@@ -1034,6 +2255,12 @@ def run_gui():
                 self.cancel(silent=True)
                 self.show_page(replace(self.current, url=url), action, index, offline=self.offline)
                 return
+            if action == 'new' and self.reuse_cache.isChecked():
+                cached = self.history.get(url)
+                if cached is not None:
+                    self.cancel(silent=True)
+                    self.show_page(cached, action, index)
+                    return
             if len(self.active) >= 3:
                 self.status.setText('Three network requests are still finishing. Try again shortly.')
                 return
@@ -1068,6 +2295,8 @@ def run_gui():
             threading.Thread(target=worker, daemon=True).start()
 
         def poll(self):
+            if self.tree_token is not None or not self.tree_results.empty():
+                self.poll_tree()
             while True:
                 try:
                     job, page, error = self.results.get_nowait()
@@ -1131,6 +2360,9 @@ def run_gui():
                 self.go()
 
         def stop_loading(self):
+            if self.tabs.currentWidget() is self.tree_panel and self.tree_token is not None:
+                self.stop_tree()
+                return
             self.cancel()
             if self.rendering:
                 self.view.stop()
@@ -1155,7 +2387,7 @@ def run_gui():
             self.history.remember(page, action, index, offline=offline)
             self.current = page
             self.address.setText(page.url)
-            self.setWindowTitle((preview.title + ' — ' if preview.title else '') + 'HTML Copy Browser 4.0')
+            self.setWindowTitle((preview.title + ' — ' if preview.title else '') + 'HTML Copy Browser 8.0')
             self.source_ready = False
             self.source.clear()
             self.text_view.clear()
@@ -1272,6 +2504,10 @@ def run_gui():
                 self.status.setText('Link address copied.')
 
         def find_text(self, backward=False):
+            if self.tabs.currentWidget() is self.tree_panel:
+                self.next_tree_match()
+                self.tree_search.setFocus()
+                return
             if self.tabs.currentIndex() == 2:
                 self.filter.setText(self.find.text())
                 return
@@ -1417,7 +2653,10 @@ def run_gui():
                 self.store_bookmarks(bookmarks)
 
         def closeEvent(self, event):
+            self.tree_closed.set()
+            self.stop_tree()
             self.timer.stop()
+            self.tree_filter_timer.stop()
             self.view.stop()
             for token in self.active.values():
                 token.set()
@@ -1673,6 +2912,360 @@ class CoreTests(unittest.TestCase):
                 self.assertIn("default-src 'none'", response.headers['Content-Security-Policy'])
         finally:
             for server in (upstream, preview): server.shutdown(); server.server_close()
+
+
+class SiteTreeTests(unittest.TestCase):
+    @staticmethod
+    def fake_fetch(pages, calls):
+        def fetch(url, cancel):
+            check_cancel(cancel)
+            calls.append(url)
+            if url not in pages:
+                raise OSError('Missing fixture: ' + url)
+            value = pages[url]
+            final, code, source = value if isinstance(value, tuple) else (url, 200, value)
+            return Page(final, code, source.encode(), source, 'text/html', 0)
+        return fetch
+
+    def test_ultra_limits_and_budgets(self):
+        root = 'https://example.com/'
+        pages = {root: '<a href="/a">A</a><a href="/b">B</a><a href="/c">C</a>',
+                 root+'a': '<a href="/">Root</a>', root+'b': '<a href="/a">A</a>'}
+        nodes, stats = crawl_site(root, 200, 100000, fetcher=self.fake_fetch(pages, []),
+                                  delay=0, respect_robots=False, workers=64, graph_limit=0, link_limit=2)
+        self.assertEqual(len(nodes), 3)
+        self.assertEqual(stats['truncated_pages'], 1)
+        self.assertTrue(stats['graph_capped'])
+        self.assertEqual(stats['graph'], ((1, 2), (1, 3)))
+        self.assertEqual(graph_connections(stats['graph'], 2), ([1], []))
+        with self.assertRaises(ValueError):
+            crawl_site(root, 201, 1)
+        with self.assertRaises(ValueError):
+            crawl_site(root, 0, 100001)
+
+    def test_ultra_compressed_archive_and_deep_tree(self):
+        nodes = [TreeNode(i+1, i if i else None, f'https://example.com/{i}', str(i), i)
+                 for i in range(201)]
+        graph = tuple((i, i+1) for i in range(1, 201))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'deep.json.gz'
+            save_tree_archive(path, nodes, graph)
+            self.assertEqual(path.read_bytes()[:2], b'\x1f\x8b')
+            self.assertEqual(load_tree_archive(path), (tuple(nodes), graph))
+        self.assertEqual(len(tree_visible_ids(nodes, 'url:/200')[0]), 201)
+
+    def test_ultra_retry_after(self):
+        self.assertEqual(retry_after_seconds((('Retry-After', '7'),)), 7)
+        self.assertEqual(retry_after_seconds((('Retry-After', '999999'),)), 3600)
+        self.assertEqual(retry_after_seconds(()), 30)
+        self.assertEqual(retry_after_seconds((('retry-after', 'bad'),)), 30)
+
+    def test_advanced_graph_and_filters(self):
+        root = 'https://example.com/'
+        pages = {root: '<a href="/ok/a">A</a><a href="/ok/b">B</a><a href="/ok/no">No</a><a href="/other">Other</a>',
+                 root+'ok/a': '<a href="/ok/b">B</a><a href="/ok/c">C</a><a href="/ok/d">D</a><a href="/ok/e">E</a>',
+                 root+'ok/b': '<a href="/ok/a">A</a>', root+'ok/c': '<title>C</title><a href="/ok/a">A</a><a href="/new">New</a>', root+'ok/d': '<title>D</title>'}
+        nodes, stats = crawl_site(root, 2, 20, fetcher=self.fake_fetch(pages, []), delay=0, respect_robots=False,
+                                  include='/ok/', exclude='/no', branch_limit=2, workers=3)
+        ids = {n.url: n.id for n in nodes}
+        self.assertNotIn(root+'other', ids)
+        self.assertEqual(stats['filtered'], 2)
+        self.assertEqual(stats['branch_skipped'], 1)
+        self.assertNotIn(root+'ok/e', ids)
+        self.assertNotIn(root+'new', ids)
+        self.assertIn((ids[root+'ok/c'], ids[root+'ok/a']), stats['graph'])
+        self.assertIn((ids[root+'ok/a'], ids[root+'ok/b']), stats['graph'])
+        self.assertIn((ids[root+'ok/b'], ids[root+'ok/a']), stats['graph'])
+        self.assertGreater(nodes[0].bytes, 0)
+        self.assertEqual(tree_visible_ids(nodes, 'url:ok/b', 'Success', 1)[1], {ids[root+'ok/b']})
+
+    def test_advanced_archive(self):
+        nodes = [TreeNode(1, None, 'https://example.com/', 'Home', 0), TreeNode(2, 1, 'https://example.com/a', 'A', 1)]
+        edges = ((1, 2), (2, 1))
+        with tempfile.TemporaryDirectory() as directory:
+            p = Path(directory)/'tree.json'
+            save_tree_archive(p, nodes, edges)
+            self.assertEqual(load_tree_archive(p), (tuple(nodes), edges))
+            data = json.loads(p.read_text())
+            data['nodes'][1]['parent'] = 2
+            p.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                load_tree_archive(p)
+            data['nodes'][1]['parent'] = 1
+            data['edges'].append([2, 99])
+            p.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                load_tree_archive(p)
+
+    def test_advanced_pause(self):
+        root = 'https://example.com/'
+        pause, cancel = threading.Event(), threading.Event()
+        pause.set()
+        calls = []
+        def resume():
+            time.sleep(0.15)
+            pause.clear()
+        thread = threading.Thread(target=resume)
+        thread.start()
+        start = time.monotonic()
+        try:
+            nodes, stats = crawl_site(root, 0, 1, fetcher=self.fake_fetch({root: '<title>Home</title>'}, calls),
+                                      delay=0, respect_robots=False, pause=pause, cancel=cancel)
+            self.assertGreaterEqual(time.monotonic()-start, 0.14)
+            self.assertEqual(calls, [root])
+            self.assertEqual(nodes[0].title, 'Home')
+        finally:
+            thread.join()
+
+    def test_tree_url_identity(self):
+        self.assertEqual(tree_url('HTTPS://EXAMPLE.COM:443/a#one'), 'https://example.com/a')
+        self.assertEqual(tree_url('http://example.com:80/#two'), 'http://example.com/')
+        self.assertNotEqual(tree_url('https://example.com/a'), tree_url('https://example.com/a/'))
+        self.assertNotEqual(tree_url('https://example.com/a?q=1'), tree_url('https://example.com/a?q=2'))
+
+    def test_extract_tree_links(self):
+        source = '''<html><head><title>A &amp; B</title><base href="/section/"></head>
+        <body><a href="item#one">First</a><a href="item#two">Second</a>
+        <a href="mailto:a@b.test">Mail</a><a href="javascript:bad()">No</a>
+        <a href="pic"><img alt="Image link"></a><area href="/map" alt="Map">
+        <template><a href="/ignored">Ignored</a></template></body></html>'''
+        page = Page('https://example.com/', 200, source.encode(), source, 'text/html', 0)
+        title, links = extract_tree_links(page)
+        self.assertEqual(title, 'A & B')
+        self.assertEqual(dict(links), {'https://example.com/section/item': 'First',
+                         'https://example.com/section/pic': 'Image link', 'https://example.com/map': 'Map'})
+
+    def test_tree_breadth_first_and_cycles(self):
+        root = 'https://example.com/'
+        pages = {root: '<a href="/a">A</a><a href="/b">B</a><a href="/a#x">Duplicate</a>',
+                 root+'a': '<a href="/">Root</a><a href="/c">C</a><a href="/b">B again</a>',
+                 root+'b': '<a href="/c">C again</a>', root+'c': '<a href="/d">D</a>'}
+        calls = []
+        nodes, stats = crawl_site(root, 2, 20, fetcher=self.fake_fetch(pages, calls), delay=0, respect_robots=False)
+        self.assertEqual(calls, [root, root+'a', root+'b', root+'c'])
+        self.assertEqual([n.depth for n in nodes], [0, 1, 1, 2])
+        self.assertEqual(nodes[3].parent, nodes[1].id)
+        self.assertEqual(stats['duplicates'], 3)
+        self.assertEqual(len({n.url for n in nodes}), len(nodes))
+
+    def test_tree_page_limit_and_zero_depth(self):
+        root = 'https://example.com/'
+        pages = {root: '<a href="/a">A</a><a href="/b">B</a>', root+'a': '<a href="/c">C</a>'}
+        calls = []
+        fetch = self.fake_fetch(pages, calls)
+        nodes, stats = crawl_site(root, 10, 2, fetcher=fetch, delay=0, respect_robots=False)
+        self.assertEqual(len(nodes), 2)
+        self.assertTrue(stats['limit_reached'])
+        self.assertEqual(calls, [root, root+'a'])
+        calls.clear()
+        nodes, stats = crawl_site(root, 0, 100, fetcher=fetch, delay=0, respect_robots=False)
+        self.assertEqual(len(nodes), 1)
+        self.assertEqual(calls, [root])
+        self.assertFalse(stats['limit_reached'])
+
+    def test_tree_redirect_merges(self):
+        root = 'https://example.com/'
+        pages = {root: '<a href="/alias">Alias</a><a href="/real">Real</a><a href="/later">Later</a>',
+                 root+'alias': (root+'real', 200, '<a href="/child">Child</a>'),
+                 root+'later': (root+'real', 200, '<a href="/child">Child</a>'),
+                 root+'child': '<a href="/alias">Alias again</a>'}
+        calls, events = [], []
+        nodes, stats = crawl_site(root, 3, 10, emit=lambda k,v: events.append((k,v)),
+                                  fetcher=self.fake_fetch(pages,calls), delay=0, respect_robots=False)
+        self.assertEqual([n.url for n in nodes], [root, root+'real', root+'child'])
+        self.assertEqual(calls, [root, root+'alias', root+'later', root+'child'])
+        self.assertEqual(nodes[2].parent, nodes[1].id)
+        self.assertEqual(sum(k == 'remove' for k,v in events), 2)
+        self.assertEqual(stats['duplicates'], 3)
+
+    def test_tree_scope_and_failures(self):
+        root = 'https://example.com/'
+        other = 'https://other.example/'
+        pages = {root: f'<a href="{other}">Other</a><a href="/404">Missing</a><a href="/broken">Broken</a>',
+                 other: '<title>External</title>', root+'404': (root+'404', 404, '<a href="/no">No</a>')}
+        calls = []
+        fetch = self.fake_fetch(pages,calls)
+        nodes, stats = crawl_site(root, 2, 20, fetcher=fetch, delay=0, respect_robots=False)
+        self.assertNotIn(other, calls)
+        self.assertEqual(stats['errors'], 2)
+        self.assertEqual(stats['skipped'], 1)
+        self.assertEqual(nodes[1].status, 'HTTP 404')
+        self.assertTrue(nodes[2].status.startswith('Error:'))
+        nodes, stats = crawl_site(root, 2, 20, same_host=False, fetcher=fetch, delay=0, respect_robots=False)
+        self.assertIn(other, [n.url for n in nodes])
+        self.assertNotIn(root+'no', calls)
+
+    def test_tree_robots(self):
+        root = 'https://example.com/'
+        pages = {root+'robots.txt': 'User-agent: *\nDisallow: /private\n',
+                 root: '<a href="/private">Private</a><a href="/public">Public</a>',
+                 root+'public': '<title>Public</title>'}
+        calls = []
+        nodes, stats = crawl_site(root, 2, 20, fetcher=self.fake_fetch(pages,calls), delay=0)
+        self.assertEqual(calls, [root+'robots.txt', root, root+'public'])
+        self.assertTrue(nodes[1].status.startswith('Skipped'))
+        self.assertEqual(stats['skipped'], 1)
+
+    def test_tree_cancel(self):
+        root = 'https://example.com/'
+        pages = {root: '<a href="/a">A</a><a href="/b">B</a>'}
+        cancel = threading.Event()
+        calls = []
+        def emit(kind, value):
+            if kind == 'node' and value.depth == 1:
+                cancel.set()
+        nodes, stats = crawl_site(root, 3, 20, cancel=cancel, emit=emit,
+                                  fetcher=self.fake_fetch(pages,calls), delay=0, respect_robots=False)
+        self.assertTrue(stats['cancelled'])
+        self.assertEqual(calls, [root])
+        self.assertEqual(nodes[1].status, 'Cancelled')
+
+    def test_tree_search_and_csv(self):
+        nodes = [TreeNode(1, None, 'https://example.com/', 'Home', 0),
+                 TreeNode(2, 1, 'https://example.com/a', 'A', 1),
+                 TreeNode(3, 2, 'https://example.com/b', 'B', 2, title='Target'),
+                 TreeNode(4, 1, 'https://example.com/c', '=Other', 1)]
+        self.assertEqual(tree_visible_ids(nodes, 'target'), ({1, 2, 3}, {3}))
+        self.assertEqual(tree_visible_ids(nodes, 'not found'), (set(), set()))
+        self.assertEqual(tree_visible_ids(nodes, ''), ({1,2,3,4}, set()))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'tree.csv'
+            export_site_tree(path, nodes)
+            with path.open(encoding='utf-8-sig', newline='') as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(rows[2]['Parent URL'], nodes[1].url)
+            self.assertEqual(rows[3]['Link text'], "'=Other")
+
+    def test_parallel_tree_stable_and_bounded(self):
+        root = 'https://example.com/'
+        pages = {root: ''.join(f'<a href="/{i}">Page {i}</a>' for i in range(12))}
+        pages.update({root+str(i): f'<title>Page {i}</title><a href="/shared">Shared</a>' for i in range(12)})
+        pages[root+'shared'] = '<title>Shared</title><a href="/">Root</a>'
+        lock = threading.Lock()
+        running = peak = 0
+        calls = []
+        def fetch(url, cancel):
+            nonlocal running, peak
+            with lock:
+                running += 1
+                peak = max(peak, running)
+                calls.append(url)
+            try:
+                if cancel.wait(0.025):
+                    raise Cancelled('Stopped')
+                source = pages[url]
+                return Page(url, 200, source.encode(), source, 'text/html', 0)
+            finally:
+                with lock:
+                    running -= 1
+        baseline, seq = crawl_site(root, 2, 100, fetcher=fetch, delay=0, respect_robots=False)
+        peak = 0
+        calls.clear()
+        parallel, par = crawl_site(root, 2, 100, fetcher=fetch, delay=0, respect_robots=False, workers=4)
+        self.assertEqual(baseline, parallel)
+        self.assertEqual(len(calls), len(set(calls)))
+        self.assertEqual(par['attempted'], len(calls))
+        self.assertGreaterEqual(peak, 2)
+        self.assertLessEqual(peak, 4)
+        self.assertEqual(seq['duplicates'], par['duplicates'])
+
+    def test_parallel_redirect_aliases(self):
+        root = 'https://example.com/'
+        pages = {root: '<a href="/alias">Alias</a><a href="/real">Real</a><a href="/alias2">Alias 2</a>',
+                 root+'alias': (root+'real', 200, '<a href="/child">Child</a>'),
+                 root+'alias2': (root+'real', 200, '<a href="/child">Child</a>'),
+                 root+'real': '<a href="/child">Child</a>', root+'child': '<a href="/alias">Alias</a>'}
+        calls = []
+        nodes, stats = crawl_site(root, 3, 10, fetcher=self.fake_fetch(pages,calls),
+                                  delay=0, respect_robots=False, workers=4)
+        self.assertEqual([n.url for n in nodes], [root, root+'real', root+'child'])
+        self.assertEqual(nodes[2].parent, nodes[1].id)
+        self.assertEqual(set(stats['graph']), {(nodes[0].id, nodes[1].id), (nodes[1].id, nodes[2].id), (nodes[2].id, nodes[1].id)})
+        self.assertEqual(stats['attempted'], len(calls))
+        self.assertEqual(stats['duplicates'], 3)
+
+    def test_parallel_robots_and_pacing(self):
+        root = 'https://example.com/'
+        other = 'https://other.example/'
+        pages = {root+'robots.txt': 'User-agent: *\nDisallow:',
+                 other+'robots.txt': 'User-agent: *\nDisallow: /private',
+                 root: ''.join(f'<a href="{other}{i}">Page</a>' for i in range(5)) + f'<a href="{other}private">Private</a>'}
+        pages.update({other+str(i): '<title>Page</title>' for i in range(5)})
+        events = []
+        def fetch(url, cancel):
+            events.append((url, time.monotonic()))
+            if cancel.wait(0.015):
+                raise Cancelled('Stopped')
+            source = pages[url]
+            return Page(url, 200, source.encode(), source, 'text/html', 0)
+        nodes, stats = crawl_site(root, 1, 100, same_host=False, fetcher=fetch, delay=0.03, workers=6)
+        self.assertEqual(sum(u == other+'robots.txt' for u,t in events), 1)
+        self.assertNotIn(other+'private', [u for u,t in events])
+        times = sorted(t for u,t in events if u.startswith(other))
+        self.assertTrue(all(b-a >= 0.025 for a,b in zip(times,times[1:])))
+        self.assertEqual(stats['skipped'], 1)
+
+    def test_parallel_cancel_active(self):
+        root = 'https://example.com/'
+        cancel = threading.Event()
+        started = threading.Event()
+        def fetch(url, token):
+            if url != root:
+                started.set()
+                if token.wait(2):
+                    raise Cancelled('Stopped')
+            source = ''.join(f'<a href="/{i}">Page</a>' for i in range(20)) if url == root else ''
+            return Page(url, 200, source.encode(), source, 'text/html', 0)
+        def stop():
+            started.wait(1)
+            cancel.set()
+        thread = threading.Thread(target=stop)
+        thread.start()
+        try:
+            nodes, stats = crawl_site(root, 2, 100, cancel=cancel, fetcher=fetch,
+                                      delay=0, respect_robots=False, workers=4)
+            self.assertTrue(stats['cancelled'])
+            self.assertTrue(any(n.status == 'Cancelled' for n in nodes))
+            self.assertLessEqual(stats['attempted'], 5)
+        finally:
+            thread.join()
+
+    def test_leaf_parser_and_cached_links(self):
+        source = '<title>Leaf</title><a href="/a">One</a><a href="/a">Two</a>'
+        page = Page('https://example.com/', 200, source.encode(), source, 'text/html', 0)
+        self.assertEqual(extract_tree_links(page, collect_links=False), ('Leaf', ()))
+        self.assertEqual(extract_tree_links(page), ('Leaf', (('https://example.com/a', 'One'),)))
+
+    def test_tree_real_http_and_redirect_scope(self):
+        requested = []
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_GET(self):
+                requested.append(self.path)
+                if self.path == '/external':
+                    self.send_response(302)
+                    self.send_header('Location', f'http://localhost:{self.server.server_port}/outside')
+                    self.end_headers(); return
+                bodies = {'/robots.txt': 'User-agent: *\nDisallow: /private\n',
+                          '/': '<a href="/external">External</a><a href="/public">Public</a><a href="/private">Private</a>',
+                          '/public': '<a href="/#top">Root</a>'}
+                body = bodies.get(self.path, '').encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/plain' if self.path == '/robots.txt' else 'text/html')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers(); self.wfile.write(body)
+        upstream = ThreadingHTTPServer(('127.0.0.1',0), Handler)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        try:
+            root = f'http://127.0.0.1:{upstream.server_port}/'
+            nodes, stats = crawl_site(root, 2, 20, delay=0)
+            self.assertEqual(requested, ['/robots.txt', '/', '/external', '/public'])
+            self.assertEqual(stats['nodes'], 4)
+            self.assertEqual(stats['errors'], 1)
+            self.assertEqual(stats['skipped'], 1)
+            self.assertEqual(stats['duplicates'], 1)
+        finally:
+            upstream.shutdown(); upstream.server_close()
 
 
 if __name__ == '__main__':
